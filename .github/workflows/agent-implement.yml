@@ -1,128 +1,250 @@
 name: Agent Implement
 
-# Add the `agent:implement` label to an issue. A Sandcastle agent implements it
-# on the runner, pushes an `agent/issue-<n>-<slug>` branch and opens a draft PR.
+# Label a standalone issue `agent:implement`. An agent implements it on a new
+# branch; this workflow pushes the branch, opens a draft pull request and
+# hands it to Agent Review.
 #
-# Needs: the CLAUDE_CODE_OAUTH_TOKEN repo secret, and the repo setting
-# "Allow GitHub Actions to create and approve pull requests".
+# An issue with sub-issues is a PRD and belongs to agent-implement-prd.yml,
+# which listens for the same label.
 #
-# Adapted from mattpocock/sandcastle's .github/workflows/agent-implement.yml.
+# Labels, secrets and trust rules: docs/agents/README.md
+
 on:
   issues:
     types: [labeled]
 
+# One run per issue, never cancelled. Events for other labels go to a
+# throwaway group so they cannot displace a run that is waiting its turn.
+concurrency:
+  group: ${{ github.event.label.name == 'agent:implement' && format('agent-implement-issue-{0}', github.event.issue.number) || format('agent-implement-ignored-{0}', github.run_id) }}
+  cancel-in-progress: false
+
+permissions: {}
+
+env:
+  GH_REPO: ${{ github.repository }}
+  ISSUE_NUMBER: ${{ github.event.issue.number }}
+  BASE_REF: ${{ github.event.repository.default_branch }}
+  # Whose text may reach an agent: people with write access, and this
+  # pipeline's own bot.
+  JQ_TRUSTED: >-
+    def trusted:
+    ((.authorAssociation // "") | IN("OWNER", "MEMBER", "COLLABORATOR"))
+    or ((.author.login // "") | IN("github-actions", "github-actions[bot]"));
+
 jobs:
-  implement:
+  preflight:
     if: github.event.label.name == 'agent:implement'
     runs-on: ubuntu-latest
-    timeout-minutes: 60
-    concurrency:
-      group: agent-implement-issue-${{ github.event.issue.number }}
-      cancel-in-progress: false
+    timeout-minutes: 5
+    permissions:
+      issues: write
+      pull-requests: read
+    outputs:
+      mode: ${{ steps.decide.outputs.mode }}
+    steps:
+      - name: Decide whether to run
+        id: decide
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          AUTHOR_ASSOCIATION: ${{ github.event.issue.author_association }}
+          AUTHOR_LOGIN: ${{ github.event.issue.user.login }}
+        run: |
+          set -euo pipefail
+          api="repos/$GH_REPO/issues/$ISSUE_NUMBER"
+
+          refuse() {
+            # $1 = comment to post. $2 = "blocked" to also add agent:blocked.
+            gh api -X DELETE "$api/labels/agent%3Aimplement" >/dev/null 2>&1 || true
+            if [ "${2:-}" = "blocked" ]; then
+              gh api -X POST "$api/labels" -f "labels[]=agent:blocked" >/dev/null
+            fi
+            gh api -X POST "$api/comments" -f "body=$1" >/dev/null
+            echo "mode=refused" >> "$GITHUB_OUTPUT"
+            exit 0
+          }
+
+          issue=$(gh api "$api")
+          sub_issues=$(jq '.sub_issues_summary.total // 0' <<<"$issue")
+          parent=$(jq -r '.parent_issue_url // ""' <<<"$issue")
+
+          if [ "$sub_issues" != "0" ]; then
+            echo "Issue #$ISSUE_NUMBER has sub-issues, so Agent Implement PRD handles it."
+            echo "mode=skip" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          case "$AUTHOR_ASSOCIATION" in
+            OWNER | MEMBER | COLLABORATOR) trusted=true ;;
+            *) trusted=false ;;
+          esac
+          if [ "$AUTHOR_LOGIN" = "github-actions[bot]" ]; then
+            trusted=true
+          fi
+          if [ "$trusted" != "true" ]; then
+            refuse "Refused to run: agents only work on issues written by someone with write access to this repository, and ${AUTHOR_LOGIN} does not have it. A maintainer can open a new issue that restates the request and label that one." blocked
+          fi
+
+          if [ -n "$parent" ]; then
+            refuse "Refused to run: this issue is a sub-issue of #${parent##*/}. Label the parent PRD \`agent:implement\` instead; it works through its sub-issues in order." blocked
+          fi
+
+          existing=$(gh pr list --repo "$GH_REPO" --state open --search "in:body \"#$ISSUE_NUMBER\"" --json url,body \
+            | jq -r --arg n "$ISSUE_NUMBER" '[.[] | select((.body // "") | test("(?i)\\b(closes|fixes|resolves)\\s+#" + $n + "\\b"))][0].url // ""')
+          if [ -n "$existing" ]; then
+            refuse "Refused to run: $existing already targets this issue. Close it first, then re-add \`agent:implement\`."
+          fi
+
+          echo "mode=run" >> "$GITHUB_OUTPUT"
+
+  implement:
+    needs: preflight
+    if: needs.preflight.outputs.mode == 'run'
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
     permissions:
       contents: write
       issues: write
       pull-requests: write
-
     env:
-      ISSUE_NUMBER: ${{ github.event.issue.number }}
       ISSUE_TITLE: ${{ github.event.issue.title }}
-      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-      GH_REPO: ${{ github.repository }}
-
     steps:
-      - name: Ensure status labels exist
+      - name: Accept the issue
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          gh label create "agent:in-progress" --color "FBCA04" --description "A Sandcastle agent is working on this" 2>/dev/null || true
-          gh label create "agent:blocked" --color "D93F0B" --description "The Sandcastle agent run failed" 2>/dev/null || true
+          api="repos/$GH_REPO/issues/$ISSUE_NUMBER"
+          gh api -X DELETE "$api/labels/agent%3Aimplement" >/dev/null 2>&1 || true
+          gh api -X DELETE "$api/labels/agent%3Ablocked" >/dev/null 2>&1 || true
+          gh api -X POST "$api/labels" -f "labels[]=agent:in-progress" >/dev/null
 
-      - name: Transition labels
+      - name: Fetch the issue
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          gh issue edit "$ISSUE_NUMBER" --remove-label "agent:implement" || true
-          gh issue edit "$ISSUE_NUMBER" --remove-label "agent:blocked" || true
-          gh issue edit "$ISSUE_NUMBER" --add-label "agent:in-progress"
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/agent-context" "$RUNNER_TEMP/agent-output"
+          gh issue view "$ISSUE_NUMBER" --repo "$GH_REPO" --json number,title,body,comments \
+            | jq "$JQ_TRUSTED"'
+                {
+                  number, title, body,
+                  comments: [.comments[] | select(trusted) | {author: .author.login, createdAt, body}],
+                  omittedComments: ([.comments[] | select(trusted | not)] | length)
+                }' > "$RUNNER_TEMP/agent-context/issue.json"
 
-      - name: Checkout main
+      - name: Check out the base branch
         uses: actions/checkout@v4
         with:
-          ref: main
+          ref: ${{ github.event.repository.default_branch }}
           fetch-depth: 0
+          persist-credentials: false
 
-      - name: Compute branch name
+      - name: Create the branch
         id: branch
         run: |
-          slug=$(echo "$ISSUE_TITLE" | tr '[:upper:]' '[:lower:]' | sed -E 's/[^a-z0-9]+/-/g; s/^-+|-+$//g' | cut -c1-50)
-          branch="agent/issue-${ISSUE_NUMBER}-${slug}"
-          echo "name=$branch" >> "$GITHUB_OUTPUT"
-
-      - name: Create branch
-        env:
-          BRANCH: ${{ steps.branch.outputs.name }}
-        run: |
+          set -euo pipefail
+          slug=$(printf '%s' "$ISSUE_TITLE" | tr '[:upper:]' '[:lower:]' | sed -E 's/[^a-z0-9]+/-/g; s/^-+//' | cut -c1-50 | sed -E 's/-+$//')
+          branch="agent/issue-${ISSUE_NUMBER}${slug:+-$slug}"
           git config user.name "sandcastle-agent[bot]"
           git config user.email "sandcastle-agent[bot]@users.noreply.github.com"
-          git checkout -b "$BRANCH"
+          git checkout -b "$branch"
+          echo "name=$branch" >> "$GITHUB_OUTPUT"
 
-      - name: Setup Node.js
-        uses: actions/setup-node@v4
-        with:
-          node-version: 22
+      - name: Set up
+        uses: ./.github/actions/setup
 
-      - name: Install dependencies
-        run: npm ci
-
-      - name: Install Claude Code
-        run: npm install -g @anthropic-ai/claude-code
-
-      - name: Run implementation agent
+      # The agent steps get the Claude token and no GitHub token. Every push,
+      # label and comment happens in the steps around them.
+      - name: Run the implement agent
         env:
           CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
           BRANCH: ${{ steps.branch.outputs.name }}
-          OUTPUT_DIR: ${{ runner.temp }}
-        run: npx tsx .sandcastle/agent-workflows/implement/implement.mts
+          OUTPUT_DIR: ${{ runner.temp }}/agent-output
+          CONTEXT_DIR: ${{ runner.temp }}/agent-context
+        run: npx tsx .sandcastle/implement/implement.ts
 
-      - name: Push branch
+      # Force is safe: the branch name comes from the issue number, and the
+      # preflight made sure no open pull request targets this issue, so any
+      # branch already on GitHub is a leftover from a failed run.
+      - name: Push the branch
         env:
-          BRANCH: ${{ steps.branch.outputs.name }}
-        run: git push --force origin "$BRANCH"
-
-      - name: Open draft PR
-        env:
+          PUSH_TOKEN: ${{ secrets.AGENT_PAT || secrets.GITHUB_TOKEN }}
           BRANCH: ${{ steps.branch.outputs.name }}
         run: |
-          # A re-run force-pushes the same branch, which updates the open PR.
-          open_prs=$(gh pr list --head "$BRANCH" --state open --json number --jq 'length')
-          if [ "$open_prs" != "0" ]; then
-            echo "A PR is already open for $BRANCH; the push updated it."
-            exit 0
+          if ! git -c core.hooksPath=/dev/null push --force \
+            "https://x-access-token:${PUSH_TOKEN}@github.com/${GH_REPO}.git" \
+            "refs/heads/${BRANCH}:refs/heads/${BRANCH}" 2> "$RUNNER_TEMP/push-error.txt"; then
+            cat "$RUNNER_TEMP/push-error.txt" >&2
+            if grep -qi "workflow" "$RUNNER_TEMP/push-error.txt"; then
+              echo "The push was rejected because the commits change files under .github/workflows/. Add an AGENT_PAT secret that may update workflows, then retry." > "$RUNNER_TEMP/agent-output/failure_reason.txt"
+            fi
+            exit 1
           fi
-          title="Fix #${ISSUE_NUMBER}: ${ISSUE_TITLE}"
-          title="${title:0:256}"
-          body_file="${RUNNER_TEMP}/pr-body.md"
-          {
-            echo "Closes #${ISSUE_NUMBER}"
-            echo
-            echo "Implemented by the Sandcastle agent workflow."
-          } > "$body_file"
-          # Fall back to a regular PR where the repo's plan has no draft PRs.
-          gh pr create --draft --base main --head "$BRANCH" --title "$title" --body-file "$body_file" \
-            || gh pr create --base main --head "$BRANCH" --title "$title" --body-file "$body_file"
+
+      - name: Run the write-pr agent
+        env:
+          CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          OUTPUT_DIR: ${{ runner.temp }}/agent-output
+          CONTEXT_DIR: ${{ runner.temp }}/agent-context
+        run: npx tsx .sandcastle/write-pr/write-pr.ts
+
+      - name: Open a draft pull request
+        id: pr
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          BRANCH: ${{ steps.branch.outputs.name }}
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/agent-output"
+          title=$(head -n 1 "$out/pr_title.txt" | cut -c1-256)
+          create() {
+            gh pr create --repo "$GH_REPO" --base "$BASE_REF" --head "$BRANCH" \
+              --title "$title" --body-file "$out/pr_description.txt" "$@" | tail -n 1
+          }
+          # Fall back to a regular pull request where the plan has no drafts.
+          if ! url=$(create --draft) && ! url=$(create); then
+            echo "Could not open the pull request; the branch $BRANCH was pushed. If the log says GitHub Actions is not permitted to create pull requests, turn on \"Allow GitHub Actions to create and approve pull requests\" under Settings > Actions > General." > "$out/failure_reason.txt"
+            exit 1
+          fi
+          echo "Opened $url"
+          echo "number=${url##*/}" >> "$GITHUB_OUTPUT"
+
+      # A label added with GITHUB_TOKEN cannot start another workflow, so the
+      # hand-over uses AGENT_PAT when there is one.
+      - name: Hand over to Agent Review
+        env:
+          AGENT_PAT: ${{ secrets.AGENT_PAT }}
+          FALLBACK_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PR_NUMBER: ${{ steps.pr.outputs.number }}
+        run: |
+          add() {
+            GH_TOKEN="$1" gh api -X POST "repos/$GH_REPO/issues/$PR_NUMBER/labels" -f "labels[]=agent:review" >/dev/null
+          }
+          if [ -n "$AGENT_PAT" ] && add "$AGENT_PAT"; then
+            echo "Labelled #$PR_NUMBER agent:review with AGENT_PAT. Agent Review will start."
+          else
+            add "$FALLBACK_TOKEN"
+            echo "::warning::Labelled #$PR_NUMBER agent:review with GITHUB_TOKEN, which cannot start another workflow. Remove the label and add it again to start Agent Review."
+          fi
 
       - name: Mark blocked on failure
         if: failure()
         env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
-          reason="(no reason file written; check workflow logs)"
-          if [ -f "${RUNNER_TEMP}/failure_reason.txt" ]; then
-            reason=$(cat "${RUNNER_TEMP}/failure_reason.txt")
+          api="repos/$GH_REPO/issues/$ISSUE_NUMBER"
+          reason="(no reason was recorded; check the workflow log)"
+          if [ -s "$RUNNER_TEMP/agent-output/failure_reason.txt" ]; then
+            reason=$(cat "$RUNNER_TEMP/agent-output/failure_reason.txt")
           fi
-          body_file="${RUNNER_TEMP}/failure-comment.md"
           # shellcheck disable=SC2016
-          printf '`agent:implement` run failed.\n\n**Reason:** %s\n\n**Workflow run:** %s\n\nRe-add `agent:implement` to retry.\n' "$reason" "$RUN_URL" > "$body_file"
-          gh issue edit "$ISSUE_NUMBER" --add-label "agent:blocked" || true
-          gh issue comment "$ISSUE_NUMBER" --body-file "$body_file"
+          printf '`agent:implement` run failed.\n\n**Reason:** %s\n\n**Workflow run:** %s\n\nRe-add `agent:implement` to retry.\n' "$reason" "$RUN_URL" > "$RUNNER_TEMP/blocked.md"
+          gh api -X POST "$api/labels" -f "labels[]=agent:blocked" >/dev/null || true
+          gh api -X POST "$api/comments" -F "body=@$RUNNER_TEMP/blocked.md" >/dev/null
 
-      - name: Always remove in-progress
+      - name: Release the lock
         if: always()
-        run: gh issue edit "$ISSUE_NUMBER" --remove-label "agent:in-progress" || true
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: gh api -X DELETE "repos/$GH_REPO/issues/$ISSUE_NUMBER/labels/agent%3Ain-progress" >/dev/null 2>&1 || true

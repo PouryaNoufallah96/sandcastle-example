@@ -2,18 +2,22 @@
   "name": "sandcastle-sample",
   "version": "1.0.0",
   "description": "",
-  "main": "index.js",
   "scripts": {
-    "test": "echo \"Error: no test specified\" && exit 1",
-    "sandcastle": "tsx .sandcastle/main.mts"
+    "test": "vitest run",
+    "sandcastle": "tsx .sandcastle/main.ts",
+    "typecheck": "tsc --noEmit"
   },
   "keywords": [],
   "author": "",
   "license": "ISC",
-  "type": "commonjs",
+  "type": "module",
   "devDependencies": {
     "@ai-hero/sandcastle": "^0.14.0",
+    "@standard-schema/spec": "^1.1.0",
+    "@types/node": "^26.6.11",
     "tsx": "^4.23.15",
+    "typescript": "^7.0.2",
+    "vitest": "^5.1.2",
     "zod": "^4.6.7"
   }
 }

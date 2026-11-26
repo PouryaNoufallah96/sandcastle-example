@@ -1,0 +1,125 @@
+name: Agent Promote Queued
+
+# When an issue closes, look at the open issues it was blocking. Any of them
+# that is labelled `agent:queued` and has no open blocker left is moved to
+# `agent:implement`.
+#
+# People apply `agent:queued`; this workflow is the only thing that removes
+# it. Blockers come from GitHub's own "blocked by" relation, never from text
+# in the issue body. No agent runs here.
+#
+# Labels, secrets and trust rules: docs/agents/README.md
+
+on:
+  issues:
+    types: [closed]
+
+permissions: {}
+
+env:
+  GH_REPO: ${{ github.repository }}
+  CLOSED_NUMBER: ${{ github.event.issue.number }}
+
+jobs:
+  promote:
+    # An issue closed as "not planned" does not unblock anything.
+    if: github.event.issue.state_reason != 'not_planned'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      issues: write
+    steps:
+      # No concurrency group on purpose. Two blockers closing seconds apart
+      # start two runs; each one re-reads the labels just before it changes
+      # them, so the second finds nothing left to do.
+      - name: Promote issues that are no longer blocked
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          AGENT_PAT: ${{ secrets.AGENT_PAT }}
+        run: |
+          set -euo pipefail
+          owner="${GH_REPO%/*}"
+          repo="${GH_REPO#*/}"
+
+          # shellcheck disable=SC2016
+          dependents=$(gh api graphql -f query='
+            query($owner: String!, $repo: String!, $number: Int!) {
+              repository(owner: $owner, name: $repo) {
+                issue(number: $number) {
+                  blocking(first: 100) { nodes { number state } }
+                }
+              }
+            }' -f owner="$owner" -f repo="$repo" -F number="$CLOSED_NUMBER" \
+            --jq '.data.repository.issue.blocking.nodes[] | select(.state == "OPEN") | .number')
+
+          if [ -z "$dependents" ]; then
+            echo "Issue #$CLOSED_NUMBER was not blocking any open issue."
+            exit 0
+          fi
+
+          read_issue() {
+            # shellcheck disable=SC2016
+            gh api graphql -f query='
+              query($owner: String!, $repo: String!, $number: Int!) {
+                repository(owner: $owner, name: $repo) {
+                  issue(number: $number) {
+                    labels(first: 100) { nodes { name } }
+                    parent { number }
+                    blockedBy(first: 100) { nodes { number state } }
+                  }
+                }
+              }' -f owner="$owner" -f repo="$repo" -F number="$1" --jq '.data.repository.issue'
+          }
+          has_label() {
+            # $1 = issue JSON, $2 = label
+            jq -e --arg label "$2" '[.labels.nodes[].name] | index($label) != null' <<<"$1" >/dev/null
+          }
+
+          for number in $dependents; do
+            api="repos/$GH_REPO/issues/$number"
+            issue=$(read_issue "$number")
+
+            if ! has_label "$issue" "agent:queued"; then
+              echo "#$number is not queued. Skipping."
+              continue
+            fi
+            if has_label "$issue" "agent:in-progress"; then
+              echo "#$number already has a run in progress. Skipping."
+              continue
+            fi
+
+            parent=$(jq -r '.parent.number // ""' <<<"$issue")
+            if [ -n "$parent" ]; then
+              gh api -X DELETE "$api/labels/agent%3Aqueued" >/dev/null 2>&1 || true
+              gh api -X POST "$api/labels" -f "labels[]=agent:blocked" >/dev/null
+              # shellcheck disable=SC2016
+              gh api -X POST "$api/comments" -f "body=$(printf 'Not promoted: this issue is a sub-issue of #%s. Label the parent PRD `agent:implement` instead; it works through its sub-issues in order.' "$parent")" >/dev/null
+              echo "#$number is a sub-issue of #$parent. Refused."
+              continue
+            fi
+
+            open_blockers=$(jq '[.blockedBy.nodes[] | select(.state == "OPEN")] | length' <<<"$issue")
+            if [ "$open_blockers" != "0" ]; then
+              echo "#$number still has $open_blockers open blocker(s). Skipping."
+              continue
+            fi
+
+            # Read the labels again right before changing them: a run started
+            # by another blocker closing may have promoted this issue already.
+            if ! has_label "$(read_issue "$number")" "agent:queued"; then
+              echo "#$number was promoted by another run. Skipping."
+              continue
+            fi
+
+            gh api -X DELETE "$api/labels/agent%3Aqueued" >/dev/null 2>&1 || true
+            gh api -X POST "$api/comments" -f "body=Unblocked by #$CLOSED_NUMBER closing. Promoting to \`agent:implement\`." >/dev/null
+
+            # A label added with GITHUB_TOKEN cannot start another workflow,
+            # so the promotion uses AGENT_PAT when there is one.
+            if [ -n "$AGENT_PAT" ] && GH_TOKEN="$AGENT_PAT" gh api -X POST "$api/labels" -f "labels[]=agent:implement" >/dev/null; then
+              echo "Promoted #$number with AGENT_PAT. Its implement run will start."
+            else
+              gh api -X POST "$api/labels" -f "labels[]=agent:implement" >/dev/null
+              echo "::warning::Promoted #$number with GITHUB_TOKEN, which cannot start another workflow. Remove agent:implement and add it again to start the run."
+            fi
+          done

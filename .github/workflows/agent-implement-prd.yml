@@ -1,0 +1,331 @@
+name: Agent Implement PRD
+
+# Label a PRD (an issue with sub-issues) `agent:implement`. Each run implements
+# the first open sub-issue on the PRD's shared branch, closes it, and labels
+# the PRD again to start the next one. When no sub-issue is left, the PRD's
+# pull request is handed to Agent Review.
+#
+# An issue without sub-issues belongs to agent-implement.yml, which listens for
+# the same label.
+#
+# Labels, secrets and trust rules: docs/agents/README.md
+
+on:
+  issues:
+    types: [labeled]
+
+# One run per PRD at a time, never cancelled. Events for other labels go to a
+# throwaway group so they cannot displace a run that is waiting its turn.
+concurrency:
+  group: ${{ github.event.label.name == 'agent:implement' && format('agent-implement-prd-issue-{0}', github.event.issue.number) || format('agent-implement-prd-ignored-{0}', github.run_id) }}
+  cancel-in-progress: false
+
+permissions: {}
+
+env:
+  GH_REPO: ${{ github.repository }}
+  ISSUE_NUMBER: ${{ github.event.issue.number }}
+  BASE_REF: ${{ github.event.repository.default_branch }}
+  # Whose text may reach an agent: people with write access, and this
+  # pipeline's own bot.
+  JQ_TRUSTED: >-
+    def trusted:
+    ((.authorAssociation // "") | IN("OWNER", "MEMBER", "COLLABORATOR"))
+    or ((.author.login // "") | IN("github-actions", "github-actions[bot]"));
+
+jobs:
+  preflight:
+    if: github.event.label.name == 'agent:implement'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      issues: write
+    outputs:
+      mode: ${{ steps.decide.outputs.mode }}
+      sub_issue: ${{ steps.decide.outputs.sub_issue }}
+    steps:
+      - name: Decide whether to run
+        id: decide
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          AUTHOR_ASSOCIATION: ${{ github.event.issue.author_association }}
+          AUTHOR_LOGIN: ${{ github.event.issue.user.login }}
+        run: |
+          set -euo pipefail
+          api="repos/$GH_REPO/issues/$ISSUE_NUMBER"
+
+          refuse() {
+            gh api -X DELETE "$api/labels/agent%3Aimplement" >/dev/null 2>&1 || true
+            gh api -X POST "$api/labels" -f "labels[]=agent:blocked" >/dev/null
+            gh api -X POST "$api/comments" -f "body=$1" >/dev/null
+            echo "mode=refused" >> "$GITHUB_OUTPUT"
+            exit 0
+          }
+
+          issue=$(gh api "$api")
+          if [ "$(jq '.sub_issues_summary.total // 0' <<<"$issue")" = "0" ]; then
+            echo "Issue #$ISSUE_NUMBER has no sub-issues, so Agent Implement handles it."
+            echo "mode=skip" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          case "$AUTHOR_ASSOCIATION" in
+            OWNER | MEMBER | COLLABORATOR) trusted=true ;;
+            *) trusted=false ;;
+          esac
+          if [ "$AUTHOR_LOGIN" = "github-actions[bot]" ]; then
+            trusted=true
+          fi
+          if [ "$trusted" != "true" ]; then
+            refuse "Refused to run: agents only work on PRDs written by someone with write access to this repository, and ${AUTHOR_LOGIN} does not have it."
+          fi
+
+          parent=$(jq -r '.parent_issue_url // ""' <<<"$issue")
+          if [ -n "$parent" ]; then
+            refuse "Refused to run: this PRD is itself a sub-issue of #${parent##*/}. Nested PRDs are not supported. Detach it from its parent, or move its sub-issues up to the parent."
+          fi
+
+          subs=$(gh api "$api/sub_issues?per_page=100")
+
+          nested=$(jq -r '[.[] | select((.sub_issues_summary.total // 0) > 0) | "#\(.number)"] | join(", ")' <<<"$subs")
+          if [ -n "$nested" ]; then
+            refuse "Refused to run: these sub-issues have sub-issues of their own, which is not supported: ${nested}. Flatten them into direct sub-issues of this PRD."
+          fi
+
+          next=$(jq -r '[.[] | select(.state == "open")][0].number // ""' <<<"$subs")
+          if [ -z "$next" ]; then
+            refuse "Refused to run: every sub-issue of this PRD is already closed, so there is nothing to implement."
+          fi
+
+          next_trusted=$(jq -r --argjson n "$next" '.[] | select(.number == $n)
+            | (((.author_association // "") | IN("OWNER", "MEMBER", "COLLABORATOR")) or ((.user.login // "") == "github-actions[bot]"))' <<<"$subs")
+          if [ "$next_trusted" != "true" ]; then
+            refuse "Refused to run: the next sub-issue, #${next}, was written by someone without write access to this repository. A maintainer can replace it with a sub-issue of their own."
+          fi
+
+          echo "Next sub-issue: #$next"
+          echo "sub_issue=$next" >> "$GITHUB_OUTPUT"
+          echo "mode=run" >> "$GITHUB_OUTPUT"
+
+  implement:
+    needs: preflight
+    if: needs.preflight.outputs.mode == 'run'
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    permissions:
+      contents: write
+      issues: write
+      pull-requests: write
+    env:
+      PRD_NUMBER: ${{ github.event.issue.number }}
+      PRD_TITLE: ${{ github.event.issue.title }}
+      SUB_ISSUE_NUMBER: ${{ needs.preflight.outputs.sub_issue }}
+    steps:
+      - name: Accept the PRD
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          api="repos/$GH_REPO/issues/$ISSUE_NUMBER"
+          gh api -X DELETE "$api/labels/agent%3Aimplement" >/dev/null 2>&1 || true
+          gh api -X DELETE "$api/labels/agent%3Ablocked" >/dev/null 2>&1 || true
+          gh api -X POST "$api/labels" -f "labels[]=agent:in-progress" >/dev/null
+
+      - name: Fetch the PRD and the sub-issue
+        id: context
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          ctx="$RUNNER_TEMP/agent-context"
+          mkdir -p "$ctx" "$RUNNER_TEMP/agent-output"
+
+          issue_json() {
+            gh issue view "$1" --repo "$GH_REPO" --json number,title,body,comments \
+              | jq "$JQ_TRUSTED"'
+                  {
+                    number, title, body,
+                    comments: [.comments[] | select(trusted) | {author: .author.login, createdAt, body}],
+                    omittedComments: ([.comments[] | select(trusted | not)] | length)
+                  }'
+          }
+
+          subs=$(gh api "repos/$GH_REPO/issues/$ISSUE_NUMBER/sub_issues?per_page=100" --jq '[.[] | {number, title, state}]')
+          issue_json "$ISSUE_NUMBER" | jq --argjson subs "$subs" '. + {subIssues: $subs}' > "$ctx/prd.json"
+          issue_json "$SUB_ISSUE_NUMBER" > "$ctx/sub-issue.json"
+          echo "sub_title=$(jq -r '.title' "$ctx/sub-issue.json")" >> "$GITHUB_OUTPUT"
+
+      - name: Check out the base branch
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      # The PRD's branch collects every sub-issue's commits. An existing branch
+      # is found by the PRD number, so renaming the PRD does not start a new one.
+      - name: Resume or create the branch
+        id: branch
+        run: |
+          set -euo pipefail
+          git config user.name "sandcastle-agent[bot]"
+          git config user.email "sandcastle-agent[bot]@users.noreply.github.com"
+          existing=$(git for-each-ref --format='%(refname:lstrip=3)' \
+            "refs/remotes/origin/agent/prd-${ISSUE_NUMBER}" \
+            "refs/remotes/origin/agent/prd-${ISSUE_NUMBER}-*" | head -n 1)
+          if [ -n "$existing" ]; then
+            branch="$existing"
+            git checkout -B "$branch" "origin/$branch"
+            echo "Resuming $branch"
+          else
+            slug=$(printf '%s' "$PRD_TITLE" | tr '[:upper:]' '[:lower:]' | sed -E 's/[^a-z0-9]+/-/g; s/^-+//' | cut -c1-50 | sed -E 's/-+$//')
+            branch="agent/prd-${ISSUE_NUMBER}${slug:+-$slug}"
+            git checkout -b "$branch"
+            echo "Created $branch"
+          fi
+          echo "name=$branch" >> "$GITHUB_OUTPUT"
+
+      - name: Set up
+        uses: ./.github/actions/setup
+
+      # The agent steps get the Claude token and no GitHub token. Every push,
+      # label and comment happens in the steps around them.
+      - name: Run the implement-prd agent
+        env:
+          CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          SUB_ISSUE_TITLE: ${{ steps.context.outputs.sub_title }}
+          BRANCH: ${{ steps.branch.outputs.name }}
+          OUTPUT_DIR: ${{ runner.temp }}/agent-output
+          CONTEXT_DIR: ${{ runner.temp }}/agent-context
+        run: npx tsx .sandcastle/implement-prd/implement-prd.ts
+
+      - name: Record the result
+        id: result
+        run: |
+          echo "sha=$(git rev-parse --short HEAD)" >> "$GITHUB_OUTPUT"
+          echo "ahead=$(git rev-list --count "origin/${BASE_REF}..HEAD")" >> "$GITHUB_OUTPUT"
+
+      # Never force: the branch holds earlier sub-issues' commits.
+      - name: Push the branch
+        env:
+          PUSH_TOKEN: ${{ secrets.AGENT_PAT || secrets.GITHUB_TOKEN }}
+          BRANCH: ${{ steps.branch.outputs.name }}
+        run: |
+          if ! git -c core.hooksPath=/dev/null push \
+            "https://x-access-token:${PUSH_TOKEN}@github.com/${GH_REPO}.git" \
+            "refs/heads/${BRANCH}:refs/heads/${BRANCH}" 2> "$RUNNER_TEMP/push-error.txt"; then
+            cat "$RUNNER_TEMP/push-error.txt" >&2
+            if grep -qi "workflow" "$RUNNER_TEMP/push-error.txt"; then
+              echo "The push was rejected because the commits change files under .github/workflows/. Add an AGENT_PAT secret that may update workflows, then retry." > "$RUNNER_TEMP/agent-output/failure_reason.txt"
+            elif grep -qiE "non-fast-forward|fetch first|rejected" "$RUNNER_TEMP/push-error.txt"; then
+              echo "The branch $BRANCH moved on GitHub while the agent was working, so its commits were not pushed. Re-add agent:implement to run again on the new head." > "$RUNNER_TEMP/agent-output/failure_reason.txt"
+            fi
+            exit 1
+          fi
+
+      - name: Close the sub-issue
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          BRANCH: ${{ steps.branch.outputs.name }}
+          SHA: ${{ steps.result.outputs.sha }}
+        run: |
+          gh issue close "$SUB_ISSUE_NUMBER" --repo "$GH_REPO" \
+            --comment "Implemented on \`$BRANCH\` at $SHA. Part of #$ISSUE_NUMBER."
+
+      - name: Look for the PRD's pull request
+        id: existing
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          BRANCH: ${{ steps.branch.outputs.name }}
+        run: |
+          number=$(gh pr list --repo "$GH_REPO" --head "$BRANCH" --state open --json number --jq '.[0].number // ""')
+          echo "number=$number" >> "$GITHUB_OUTPUT"
+
+      # A pull request needs at least one commit, so it is opened by the first
+      # run that produces one and reused by every run after that.
+      - name: Run the write-prd-pr agent
+        if: steps.existing.outputs.number == '' && steps.result.outputs.ahead != '0'
+        env:
+          CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          OUTPUT_DIR: ${{ runner.temp }}/agent-output
+          CONTEXT_DIR: ${{ runner.temp }}/agent-context
+        run: npx tsx .sandcastle/write-prd-pr/write-prd-pr.ts
+
+      - name: Open a draft pull request
+        id: opened
+        if: steps.existing.outputs.number == '' && steps.result.outputs.ahead != '0'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          BRANCH: ${{ steps.branch.outputs.name }}
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/agent-output"
+          title=$(head -n 1 "$out/pr_title.txt" | cut -c1-256)
+          create() {
+            gh pr create --repo "$GH_REPO" --base "$BASE_REF" --head "$BRANCH" \
+              --title "$title" --body-file "$out/pr_description.txt" "$@" | tail -n 1
+          }
+          # Fall back to a regular pull request where the plan has no drafts.
+          if ! url=$(create --draft) && ! url=$(create); then
+            echo "Could not open the pull request; the branch $BRANCH was pushed and sub-issue #$SUB_ISSUE_NUMBER was closed. If the log says GitHub Actions is not permitted to create pull requests, turn on \"Allow GitHub Actions to create and approve pull requests\" under Settings > Actions > General." > "$out/failure_reason.txt"
+            exit 1
+          fi
+          echo "Opened $url"
+          echo "number=${url##*/}" >> "$GITHUB_OUTPUT"
+
+      # A label added with GITHUB_TOKEN cannot start another workflow, so both
+      # hand-overs use AGENT_PAT when there is one.
+      - name: Chain to the next sub-issue or hand over to Agent Review
+        env:
+          AGENT_PAT: ${{ secrets.AGENT_PAT }}
+          FALLBACK_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PR_NUMBER: ${{ steps.existing.outputs.number || steps.opened.outputs.number }}
+        run: |
+          set -euo pipefail
+          add() {
+            # $1 = token, $2 = issue or pull request number, $3 = label
+            GH_TOKEN="$1" gh api -X POST "repos/$GH_REPO/issues/$2/labels" -f "labels[]=$3" >/dev/null
+          }
+          trigger() {
+            # $1 = issue or pull request number, $2 = label
+            if [ -n "$AGENT_PAT" ] && add "$AGENT_PAT" "$1" "$2"; then
+              echo "Labelled #$1 $2 with AGENT_PAT. The next workflow will start."
+            else
+              add "$FALLBACK_TOKEN" "$1" "$2"
+              echo "::warning::Labelled #$1 $2 with GITHUB_TOKEN, which cannot start another workflow. Remove the label and add it again to continue."
+            fi
+          }
+
+          remaining=$(GH_TOKEN="$FALLBACK_TOKEN" gh api "repos/$GH_REPO/issues/$ISSUE_NUMBER/sub_issues?per_page=100" --jq '[.[] | select(.state == "open")] | length')
+          echo "$remaining sub-issue(s) still open."
+
+          if [ "$remaining" != "0" ]; then
+            trigger "$ISSUE_NUMBER" "agent:implement"
+          elif [ -n "$PR_NUMBER" ]; then
+            trigger "$PR_NUMBER" "agent:review"
+          else
+            GH_TOKEN="$FALLBACK_TOKEN" gh api -X POST "repos/$GH_REPO/issues/$ISSUE_NUMBER/comments" \
+              -f "body=Every sub-issue is closed and none of them needed a code change, so there is no pull request to review." >/dev/null
+          fi
+
+      - name: Mark blocked on failure
+        if: failure()
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          reason="(no reason was recorded; check the workflow log)"
+          if [ -s "$RUNNER_TEMP/agent-output/failure_reason.txt" ]; then
+            reason=$(cat "$RUNNER_TEMP/agent-output/failure_reason.txt")
+          fi
+          # shellcheck disable=SC2016
+          printf '`agent:implement` run failed while working on sub-issue #%s of PRD #%s.\n\n**Reason:** %s\n\n**Workflow run:** %s\n\nRe-add `agent:implement` to the PRD to retry. The run picks up at the first open sub-issue.\n' \
+            "$SUB_ISSUE_NUMBER" "$ISSUE_NUMBER" "$reason" "$RUN_URL" > "$RUNNER_TEMP/blocked.md"
+          gh api -X POST "repos/$GH_REPO/issues/$ISSUE_NUMBER/labels" -f "labels[]=agent:blocked" >/dev/null || true
+          gh api -X POST "repos/$GH_REPO/issues/$ISSUE_NUMBER/comments" -F "body=@$RUNNER_TEMP/blocked.md" >/dev/null
+          gh api -X POST "repos/$GH_REPO/issues/$SUB_ISSUE_NUMBER/comments" -F "body=@$RUNNER_TEMP/blocked.md" >/dev/null || true
+
+      - name: Release the lock
+        if: always()
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: gh api -X DELETE "repos/$GH_REPO/issues/$ISSUE_NUMBER/labels/agent%3Ain-progress" >/dev/null 2>&1 || true

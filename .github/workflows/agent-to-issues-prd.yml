@@ -1,0 +1,184 @@
+name: Agent To Issues PRD
+
+# Label a PRD issue `agent:to-issues`. An agent breaks it into an ordered list
+# of slices; this workflow creates one issue per slice and attaches each to the
+# PRD as a sub-issue. Nothing is implemented: a person reads the sub-issues,
+# then labels the PRD `agent:implement`.
+#
+# Labels, secrets and trust rules: docs/agents/README.md
+
+on:
+  issues:
+    types: [labeled]
+
+# One run per PRD, never cancelled. Events for other labels go to a throwaway
+# group so they cannot displace a run that is waiting its turn.
+concurrency:
+  group: ${{ github.event.label.name == 'agent:to-issues' && format('agent-to-issues-prd-issue-{0}', github.event.issue.number) || format('agent-to-issues-prd-ignored-{0}', github.run_id) }}
+  cancel-in-progress: false
+
+permissions: {}
+
+env:
+  GH_REPO: ${{ github.repository }}
+  ISSUE_NUMBER: ${{ github.event.issue.number }}
+  # Whose text may reach an agent: people with write access, and this
+  # pipeline's own bot.
+  JQ_TRUSTED: >-
+    def trusted:
+    ((.authorAssociation // "") | IN("OWNER", "MEMBER", "COLLABORATOR"))
+    or ((.author.login // "") | IN("github-actions", "github-actions[bot]"));
+
+jobs:
+  preflight:
+    if: github.event.label.name == 'agent:to-issues'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      issues: write
+    outputs:
+      mode: ${{ steps.decide.outputs.mode }}
+    steps:
+      - name: Decide whether to run
+        id: decide
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          AUTHOR_ASSOCIATION: ${{ github.event.issue.author_association }}
+          AUTHOR_LOGIN: ${{ github.event.issue.user.login }}
+        run: |
+          set -euo pipefail
+          api="repos/$GH_REPO/issues/$ISSUE_NUMBER"
+
+          refuse() {
+            gh api -X DELETE "$api/labels/agent%3Ato-issues" >/dev/null 2>&1 || true
+            gh api -X POST "$api/labels" -f "labels[]=agent:blocked" >/dev/null
+            gh api -X POST "$api/comments" -f "body=$1" >/dev/null
+            echo "mode=refused" >> "$GITHUB_OUTPUT"
+            exit 0
+          }
+
+          case "$AUTHOR_ASSOCIATION" in
+            OWNER | MEMBER | COLLABORATOR) trusted=true ;;
+            *) trusted=false ;;
+          esac
+          if [ "$AUTHOR_LOGIN" = "github-actions[bot]" ]; then
+            trusted=true
+          fi
+          if [ "$trusted" != "true" ]; then
+            refuse "Refused to run: agents only work on PRDs written by someone with write access to this repository, and ${AUTHOR_LOGIN} does not have it."
+          fi
+
+          issue=$(gh api "$api")
+          existing=$(jq '.sub_issues_summary.total // 0' <<<"$issue")
+          if [ "$existing" != "0" ]; then
+            refuse "Refused to run: this PRD already has ${existing} sub-issue(s). Detach them first if you want it broken down again."
+          fi
+
+          parent=$(jq -r '.parent_issue_url // ""' <<<"$issue")
+          if [ -n "$parent" ]; then
+            refuse "Refused to run: this issue is itself a sub-issue of #${parent##*/}. Nested PRDs are not supported. Detach it from its parent first."
+          fi
+
+          echo "mode=run" >> "$GITHUB_OUTPUT"
+
+  to-issues:
+    needs: preflight
+    if: needs.preflight.outputs.mode == 'run'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      issues: write
+    env:
+      PRD_NUMBER: ${{ github.event.issue.number }}
+      PRD_TITLE: ${{ github.event.issue.title }}
+    steps:
+      - name: Accept the PRD
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          api="repos/$GH_REPO/issues/$ISSUE_NUMBER"
+          gh api -X DELETE "$api/labels/agent%3Ato-issues" >/dev/null 2>&1 || true
+          gh api -X DELETE "$api/labels/agent%3Ablocked" >/dev/null 2>&1 || true
+          gh api -X POST "$api/labels" -f "labels[]=agent:in-progress" >/dev/null
+
+      - name: Fetch the PRD
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/agent-context" "$RUNNER_TEMP/agent-output"
+          gh issue view "$ISSUE_NUMBER" --repo "$GH_REPO" --json number,title,body,comments \
+            | jq "$JQ_TRUSTED"'
+                {
+                  number, title, body,
+                  comments: [.comments[] | select(trusted) | {author: .author.login, createdAt, body}],
+                  omittedComments: ([.comments[] | select(trusted | not)] | length)
+                }' > "$RUNNER_TEMP/agent-context/prd.json"
+
+      - name: Check out the base branch
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          persist-credentials: false
+
+      - name: Set up
+        uses: ./.github/actions/setup
+
+      # The agent step gets the Claude token and no GitHub token. It drafts
+      # slices.json; the next step creates the issues.
+      - name: Run the to-issues agent
+        env:
+          CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          OUTPUT_DIR: ${{ runner.temp }}/agent-output
+          CONTEXT_DIR: ${{ runner.temp }}/agent-context
+        run: npx tsx .sandcastle/to-issues-prd/to-issues-prd.ts
+
+      # Created in list order, because Agent Implement PRD works through a
+      # PRD's sub-issues from the top.
+      - name: Create the sub-issues
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          slices="$RUNNER_TEMP/agent-output/slices.json"
+          count=$(jq 'length' "$slices")
+          created=""
+          for ((i = 0; i < count; i++)); do
+            title=$(jq -r ".[$i].title" "$slices")
+            jq -r ".[$i].body" "$slices" > "$RUNNER_TEMP/sub-issue.md"
+            url=$(gh issue create --repo "$GH_REPO" --title "$title" --body-file "$RUNNER_TEMP/sub-issue.md" | tail -n 1)
+            number="${url##*/}"
+            id=$(gh api "repos/$GH_REPO/issues/$number" --jq '.id')
+            gh api -X POST "repos/$GH_REPO/issues/$ISSUE_NUMBER/sub_issues" -F "sub_issue_id=$id" >/dev/null
+            echo "Created #$number: $title"
+            created="${created}- #${number}"$'\n'
+          done
+          # shellcheck disable=SC2016
+          printf 'Broke this PRD into %s sub-issue(s), in the order they will be implemented:\n\n%s\nRead them, edit or reorder them as needed, then label this issue `agent:implement` to start.\n' "$count" "$created" > "$RUNNER_TEMP/done.md"
+          gh api -X POST "repos/$GH_REPO/issues/$ISSUE_NUMBER/comments" -F "body=@$RUNNER_TEMP/done.md" >/dev/null
+
+      - name: Mark blocked on failure
+        if: failure()
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          api="repos/$GH_REPO/issues/$ISSUE_NUMBER"
+          reason="(no reason was recorded; check the workflow log)"
+          if [ -s "$RUNNER_TEMP/agent-output/failure_reason.txt" ]; then
+            reason=$(cat "$RUNNER_TEMP/agent-output/failure_reason.txt")
+          fi
+          # A run that failed part-way may have created some sub-issues already.
+          partial=$(gh api "$api/sub_issues?per_page=100" --jq '[.[] | "#\(.number)"] | join(", ")' 2>/dev/null || true)
+          # shellcheck disable=SC2016
+          printf '`agent:to-issues` run failed.\n\n**Reason:** %s\n\n**Sub-issues created before the failure:** %s\n\n**Workflow run:** %s\n\nDetach any sub-issues listed above, then re-add `agent:to-issues` to retry.\n' \
+            "$reason" "${partial:-none}" "$RUN_URL" > "$RUNNER_TEMP/blocked.md"
+          gh api -X POST "$api/labels" -f "labels[]=agent:blocked" >/dev/null || true
+          gh api -X POST "$api/comments" -F "body=@$RUNNER_TEMP/blocked.md" >/dev/null
+
+      - name: Release the lock
+        if: always()
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: gh api -X DELETE "repos/$GH_REPO/issues/$ISSUE_NUMBER/labels/agent%3Ain-progress" >/dev/null 2>&1 || true

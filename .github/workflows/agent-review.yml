@@ -1,0 +1,266 @@
+name: Agent Review
+
+# Label a pull request `agent:review`. An agent reviews it against its linked
+# issue and the coding standards, improves the code where it can, and reports.
+# This workflow pushes the improvement commit, posts one review with inline
+# comments, answers unresolved threads and marks the pull request ready.
+#
+# The review is always a comment, never an approval. A person merges.
+#
+# Labels, secrets and trust rules: docs/agents/README.md
+
+on:
+  # pull_request_target, not pull_request: the plain trigger needs GitHub's
+  # test merge commit, which does not exist while a pull request conflicts
+  # with its base. This trigger runs with secrets, so the jobs below only act
+  # on branches of this repository, never on forks.
+  pull_request_target:
+    types: [labeled]
+
+# Review, implement-pr and update-branch all push to the pull request's
+# branch, so they share one group per pull request and never run together.
+# Events for other labels go to a throwaway group.
+concurrency:
+  group: ${{ github.event.label.name == 'agent:review' && format('agent-mutate-pr-{0}', github.event.pull_request.number) || format('agent-review-ignored-{0}', github.run_id) }}
+  cancel-in-progress: false
+
+permissions: {}
+
+env:
+  GH_REPO: ${{ github.repository }}
+  PR_NUMBER: ${{ github.event.pull_request.number }}
+  BRANCH: ${{ github.event.pull_request.head.ref }}
+  BASE_REF: ${{ github.event.pull_request.base.ref }}
+  # Whose text may reach an agent: people with write access, and this
+  # pipeline's own bot.
+  JQ_TRUSTED: >-
+    def trusted:
+    ((.authorAssociation // "") | IN("OWNER", "MEMBER", "COLLABORATOR"))
+    or ((.author.login // "") | IN("github-actions", "github-actions[bot]"));
+
+jobs:
+  refuse:
+    if: >-
+      github.event.label.name == 'agent:review' &&
+      github.event.pull_request.head.repo.full_name != github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      pull-requests: write
+    steps:
+      - name: Refuse a pull request from a fork
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          api="repos/$GH_REPO/issues/$PR_NUMBER"
+          gh api -X DELETE "$api/labels/agent%3Areview" >/dev/null 2>&1 || true
+          gh api -X POST "$api/comments" -f "body=Refused to run: agents only work on branches of this repository, and this pull request comes from a fork." >/dev/null
+
+  review:
+    if: >-
+      github.event.label.name == 'agent:review' &&
+      github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    permissions:
+      contents: write
+      issues: read
+      pull-requests: write
+    steps:
+      - name: Accept the pull request
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          api="repos/$GH_REPO/issues/$PR_NUMBER"
+          gh api -X DELETE "$api/labels/agent%3Areview" >/dev/null 2>&1 || true
+          gh api -X DELETE "$api/labels/agent%3Ablocked" >/dev/null 2>&1 || true
+          gh api -X POST "$api/labels" -f "labels[]=agent:in-progress" >/dev/null
+
+      # Fetches the conversation and the linked issue, keeping only text from
+      # people with write access. Also reads the branch's head as it is now,
+      # which can be newer than the head recorded when the label was added.
+      - name: Fetch the pull request
+        id: context
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          ctx="$RUNNER_TEMP/agent-context"
+          mkdir -p "$ctx" "$RUNNER_TEMP/agent-output"
+
+          pr=$(gh pr view "$PR_NUMBER" --repo "$GH_REPO" --json number,title,body,comments,reviews,headRefOid)
+          echo "head_sha=$(jq -r '.headRefOid' <<<"$pr")" >> "$GITHUB_OUTPUT"
+
+          # shellcheck disable=SC2016
+          threads=$(gh api graphql -f query='
+            query($owner: String!, $repo: String!, $number: Int!) {
+              repository(owner: $owner, name: $repo) {
+                pullRequest(number: $number) {
+                  reviewThreads(first: 100) {
+                    nodes {
+                      isResolved
+                      isOutdated
+                      comments(first: 50) {
+                        nodes { databaseId path line originalLine body authorAssociation author { login } }
+                      }
+                    }
+                  }
+                }
+              }
+            }' -f owner="${GH_REPO%/*}" -f repo="${GH_REPO#*/}" -F number="$PR_NUMBER" \
+            --jq '.data.repository.pullRequest.reviewThreads.nodes')
+
+          issue=null
+          linked=$(jq -r '[(.body // "") | match("(?i)\\b(closes|fixes|resolves)\\s+#(\\d+)").captures[1].string][0] // ""' <<<"$pr")
+          if [ -n "$linked" ] \
+            && meta=$(gh api "repos/$GH_REPO/issues/$linked" --jq '{authorAssociation: .author_association, author: {login: .user.login}}' 2>/dev/null) \
+            && view=$(gh issue view "$linked" --repo "$GH_REPO" --json number,title,body,comments 2>/dev/null); then
+            issue=$(jq -n --argjson meta "$meta" --argjson view "$view" "$JQ_TRUSTED"'
+              ($meta | trusted) as $ok
+              | $view
+              | {
+                  number,
+                  title: (if $ok then .title else "(title withheld)" end),
+                  body: (if $ok then .body else "_(Withheld: this issue was written by someone without write access.)_" end),
+                  comments: [.comments[] | select(trusted) | {author: .author.login, createdAt, body}],
+                  omittedComments: ([.comments[] | select(trusted | not)] | length)
+                }')
+          fi
+
+          jq -n --argjson pr "$pr" --argjson threads "$threads" --argjson issue "$issue" "$JQ_TRUSTED"'
+            {
+              number: $pr.number,
+              title: $pr.title,
+              body: $pr.body,
+              linkedIssue: $issue,
+              issueComments: [$pr.comments[] | select(trusted) | {author: .author.login, createdAt, body}],
+              reviewSummaries: [
+                $pr.reviews[] | select(trusted) | select((.body // "") != "")
+                | {author: .author.login, state, submittedAt, body}
+              ],
+              reviewThreads: [
+                $threads[] | select(.isResolved | not) | select((.comments.nodes | length) > 0)
+                | {
+                    commentId: .comments.nodes[0].databaseId,
+                    path: .comments.nodes[0].path,
+                    line: (.comments.nodes[0].line // .comments.nodes[0].originalLine),
+                    isOutdated,
+                    comments: [.comments.nodes[] | select(trusted) | {author: .author.login, body}]
+                  }
+                | select((.comments | length) > 0)
+              ]
+            }' > "$ctx/pr.json"
+
+      - name: Check out the pull request
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.context.outputs.head_sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Switch to the branch
+        env:
+          HEAD_SHA: ${{ steps.context.outputs.head_sha }}
+        run: |
+          git checkout -B "$BRANCH" "$HEAD_SHA"
+          git config user.name "sandcastle-agent[bot]"
+          git config user.email "sandcastle-agent[bot]@users.noreply.github.com"
+
+      - name: Set up
+        uses: ./.github/actions/setup
+
+      # The agent step gets the Claude token and no GitHub token. Every push,
+      # label and comment happens in the steps around it.
+      - name: Run the review agent
+        env:
+          CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          OUTPUT_DIR: ${{ runner.temp }}/agent-output
+          CONTEXT_DIR: ${{ runner.temp }}/agent-context
+        run: npx tsx .sandcastle/review/review.ts
+
+      # The lease only lets the push through if the branch on GitHub is still
+      # at the commit this run checked out.
+      - name: Push the improvement commit
+        env:
+          PUSH_TOKEN: ${{ secrets.AGENT_PAT || secrets.GITHUB_TOKEN }}
+          HEAD_SHA: ${{ steps.context.outputs.head_sha }}
+        run: |
+          out="$RUNNER_TEMP/agent-output"
+          if [ "$(cat "$out/has_commits.txt" 2>/dev/null)" != "true" ]; then
+            echo "The review made no commit. Nothing to push."
+            exit 0
+          fi
+          if ! git -c core.hooksPath=/dev/null push \
+            --force-with-lease="refs/heads/${BRANCH}:${HEAD_SHA}" \
+            "https://x-access-token:${PUSH_TOKEN}@github.com/${GH_REPO}.git" \
+            "refs/heads/${BRANCH}:refs/heads/${BRANCH}" 2> "$RUNNER_TEMP/push-error.txt"; then
+            cat "$RUNNER_TEMP/push-error.txt" >&2
+            if grep -qi "workflow" "$RUNNER_TEMP/push-error.txt"; then
+              echo "The push was rejected because the commits change files under .github/workflows/. Add an AGENT_PAT secret that may update workflows, then retry." > "$out/failure_reason.txt"
+            elif grep -qiE "stale info|non-fast-forward|fetch first|rejected" "$RUNNER_TEMP/push-error.txt"; then
+              echo "The branch moved on GitHub during the review, so the review's commit was not pushed and no review was posted. Re-add agent:review to review the new head." > "$out/failure_reason.txt"
+            fi
+            exit 1
+          fi
+
+      - name: Post the review
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/agent-output"
+          reviews="repos/$GH_REPO/pulls/$PR_NUMBER/reviews"
+          if ! gh api -X POST "$reviews" --input "$out/review_payload.json" >/dev/null; then
+            echo "::warning::GitHub rejected the review with its inline comments. Posting them inside the summary instead."
+            jq '{
+                  commit_id, event,
+                  body: (.body + (if (.comments | length) > 0
+                    then "\n\n**Inline comments:**\n\n" + ([.comments[] | "- `\(.path):\(.line)`: \(.body)"] | join("\n"))
+                    else "" end))
+                }' "$out/review_payload.json" > "$out/review_summary_only.json"
+            gh api -X POST "$reviews" --input "$out/review_summary_only.json" >/dev/null
+          fi
+
+      # AGENT_PAT, when present, lets the ready_for_review event start the Test workflow.
+      - name: Mark the pull request ready for review
+        env:
+          GH_TOKEN: ${{ secrets.AGENT_PAT || secrets.GITHUB_TOKEN }}
+        run: |
+          gh pr ready "$PR_NUMBER" --repo "$GH_REPO" \
+            || echo "::warning::Could not mark pull request $PR_NUMBER ready for review."
+
+      - name: Reply in review threads
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/agent-output"
+          count=$(jq 'length' "$out/replies.json")
+          for ((i = 0; i < count; i++)); do
+            id=$(jq -r ".[$i].commentId" "$out/replies.json")
+            jq -r ".[$i].body" "$out/replies.json" > "$RUNNER_TEMP/reply.md"
+            gh api -X POST "repos/$GH_REPO/pulls/$PR_NUMBER/comments/$id/replies" -F "body=@$RUNNER_TEMP/reply.md" >/dev/null \
+              || echo "::warning::Could not reply to review comment $id."
+          done
+
+      - name: Mark blocked on failure
+        if: failure()
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          api="repos/$GH_REPO/issues/$PR_NUMBER"
+          reason="(no reason was recorded; check the workflow log)"
+          if [ -s "$RUNNER_TEMP/agent-output/failure_reason.txt" ]; then
+            reason=$(cat "$RUNNER_TEMP/agent-output/failure_reason.txt")
+          fi
+          # shellcheck disable=SC2016
+          printf '`agent:review` run failed.\n\n**Reason:** %s\n\n**Workflow run:** %s\n\nRe-add `agent:review` to retry.\n' "$reason" "$RUN_URL" > "$RUNNER_TEMP/blocked.md"
+          gh api -X POST "$api/labels" -f "labels[]=agent:blocked" >/dev/null || true
+          gh api -X POST "$api/comments" -F "body=@$RUNNER_TEMP/blocked.md" >/dev/null
+
+      - name: Release the lock
+        if: always()
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: gh api -X DELETE "repos/$GH_REPO/issues/$PR_NUMBER/labels/agent%3Ain-progress" >/dev/null 2>&1 || true

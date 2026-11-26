@@ -1,0 +1,39 @@
+name: Test
+
+# Typecheck and unit tests. Runs on pushes to main and on pull requests.
+#
+# GitHub does not start workflows for events caused by the built-in
+# GITHUB_TOKEN, so this only runs on agent pull requests when the AGENT_PAT
+# secret is set. See docs/agents/README.md.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: test-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Check out
+        uses: actions/checkout@v4
+
+      - name: Set up
+        uses: ./.github/actions/setup
+        with:
+          claude: "false"
+
+      - name: Typecheck
+        run: npm run typecheck
+
+      - name: Unit tests
+        run: npm test

@@ -1,0 +1,107 @@
+name: Architecture Review
+
+# An agent surveys the codebase, picks the one architectural improvement that
+# would pay off most, and drafts it as a PRD. This workflow publishes the PRD
+# as an issue labelled `source:architecture-review`. A person reads it and may
+# label it `agent:to-issues`.
+#
+# It runs only when started by hand. Every run spends agent time, so the
+# weekday schedule ships switched off; uncomment it to turn it on.
+#
+# Labels, secrets and trust rules: docs/agents/README.md
+
+on:
+  workflow_dispatch:
+  # schedule:
+  #   - cron: "0 9 * * 1-5" # 09:00 UTC, Monday to Friday
+
+concurrency:
+  group: architecture-review
+  cancel-in-progress: false
+
+permissions: {}
+
+env:
+  GH_REPO: ${{ github.repository }}
+
+jobs:
+  architecture-review:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      # Earlier proposals, open and closed, so the agent does not repeat one.
+      - name: Fetch earlier proposals
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/agent-context" "$RUNNER_TEMP/agent-output"
+          gh issue list --repo "$GH_REPO" --label "source:architecture-review" --state all --limit 200 \
+            --json number,title,state > "$RUNNER_TEMP/agent-context/prior_proposals.json"
+
+      - name: Check out
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Set up
+        uses: ./.github/actions/setup
+
+      # The agent step gets the Claude token and no GitHub token. It only
+      # drafts; the next step is the one place a PRD gets published.
+      - name: Run the architecture-review agent
+        env:
+          CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          OUTPUT_DIR: ${{ runner.temp }}/agent-output
+          CONTEXT_DIR: ${{ runner.temp }}/agent-context
+        run: npx tsx .sandcastle/architecture-review/architecture-review.ts
+
+      - name: Publish the PRD
+        id: publish
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/agent-output"
+          if [ "$(jq -r '.status' "$out/architecture_review_output.json")" != "proposed" ]; then
+            echo "Nothing proposed this run."
+            exit 0
+          fi
+          gh label create "source:architecture-review" --repo "$GH_REPO" --color "5319E7" \
+            --description "PRD proposed by the Architecture Review workflow" 2>/dev/null || true
+          title=$(head -n 1 "$out/prd_title.txt" | cut -c1-256)
+          url=$(gh issue create --repo "$GH_REPO" --title "$title" --body-file "$out/prd_body.md" \
+            --label "source:architecture-review" | tail -n 1)
+          echo "Published $url"
+          echo "url=$url" >> "$GITHUB_OUTPUT"
+
+      - name: Summarize the run
+        if: always()
+        env:
+          PRD_URL: ${{ steps.publish.outputs.url }}
+        run: |
+          out="$RUNNER_TEMP/agent-output/architecture_review_output.json"
+          {
+            echo "## Architecture review"
+            echo
+            if [ ! -s "$out" ]; then
+              echo "The agent produced no output. It probably failed; check the log."
+              if [ -s "$RUNNER_TEMP/agent-output/failure_reason.txt" ]; then
+                echo
+                echo "**Reason:** $(cat "$RUNNER_TEMP/agent-output/failure_reason.txt")"
+              fi
+            elif [ "$(jq -r '.status' "$out")" = "proposed" ]; then
+              echo "**Proposed:** $(jq -r '.oneLineSummary' "$out")"
+              echo
+              echo "**PRD:** ${PRD_URL:-not published; check the log}"
+              echo
+              echo "**Candidates considered:**"
+              echo
+              jq -r '.candidatesConsidered[] | "- " + .' "$out"
+            else
+              echo "**Skipped:** $(jq -r '.reason' "$out")"
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"

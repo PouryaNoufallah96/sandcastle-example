@@ -1,0 +1,24 @@
+name: Setup
+description: Install Node, the project's dependencies and, for agent runs, the Claude Code CLI.
+
+inputs:
+  claude:
+    description: Install the Claude Code CLI.
+    default: "true"
+
+runs:
+  using: composite
+  steps:
+    - name: Set up Node
+      uses: actions/setup-node@v4
+      with:
+        node-version: 22
+
+    - name: Install dependencies
+      shell: bash
+      run: npm ci
+
+    - name: Install Claude Code
+      if: inputs.claude == 'true'
+      shell: bash
+      run: npm install -g @anthropic-ai/claude-code
